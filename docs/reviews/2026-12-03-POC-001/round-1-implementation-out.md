@@ -1,0 +1,45 @@
+﻿Review complete. All PoC files read; every claim checked against the installed 26.1.7 sources (XAF core/Blazor + DevExpress.Blazor + DevExpress.Data filtering + the 26.1.7 XAF project-template nupkg for the `Model.xafml` claim). No files changed, nothing run.
+
+## Answers
+
+**1. Earlier-round findings:** n/a.
+
+**2. `ToolbarAdaptivityController` event order — safe, VERIFIED.**
+- Activation order: plain controllers (incl. `ActionControlsSiteController`) activate during `Frame.RegisterController` in the Frame ctor (`DevExpress.ExpressApp/Frame.cs:333-335`); `WindowController`s activate later in `Window.ActivateControllers()` (`Window.cs:52-57, 67-91`), still inside `CreateWindowCore`. In all three Blazor window kinds the template is set only *after* the window object exists: main window `MainPage.razor.cs:297` (`CreateTemplate()`), MDI children `BlazorMdiShowViewStrategy.cs:63-65` (`CreateWindow` → `CreateChildTemplate()`), popups `IPopupWindowsManager.cs:73`. So `OnActivated` (which subscribes `action.CustomizeControl`, `ToolbarAdaptivityController.cs:56`) always runs before the first `Frame.TemplateChanged`.
+- On `TemplateChanged`, `ActionControlsSiteController` binds first (raising `CustomBindActionControlToAction`, where `CustomizeActionControlController.cs:66-69` copies `IModelActionBlazor.AdaptivePriority`, default 1000 per `SystemModule/Module.cs:337-339`, onto `DxToolbarItemModel.AdaptivePriority`), then raises `action.RaiseCustomizeControl(actionControl.NativeControl)` (`ActionControlsSiteController.cs:68-81`). `NativeControl => this` (`Templates/ActionControls/ActionControlBase.cs:112`), so `e.Control is DxActionItemActionControlBase<DxToolbarItemModel>` matches exactly the toolbar items, and the PoC value wins over the model value. The context-menu copy is a `DxContextMenuItemModel` control and is correctly filtered out.
+- Re-binding: only on `TemplateChanged` (`ActionControlsSiteController.cs:61-66, 144-147`) and for late-added controls via `AddActionControl` (`ActionControlsSiteController.cs:155-173`) — both re-raise `CustomizeControl` *after* `CustomBind`, so a code-set priority is never reset to the model value. A view change inside a window does not re-bind (`Frame.SetView` never calls `SetTemplate`, `Frame.cs:424-505`), and the item models persist, so the priority is not lost. Only caveat (assumption, holds here): a WindowController added to a frame whose template was already set would miss the initial bind — in this app all controllers exist at window creation.
+
+**3. `Frame.Template` at activation — VERIFIED.** In 26.1 Blazor it is always `null` when a WindowController activates (templates created after the window ctor, see above); the direct `ConfigureToolbar()` call in `OnActivated` (`ToolbarAdaptivityController.cs:60`) covers the already-set case anyway. `SetTemplate` raises `TemplateChanged` on every instance change, including to `null` on template disposal (`Frame.cs:402-417`, `58-62`). No path changes `Template` silently, so `ConfigureToolbar` cannot miss the real toolbar.
+
+**4a. DetailView `SelectionChanged` — YES, it fires on record navigation, VERIFIED.** `DetailView.CurrentObject` setter calls `OnSelectionChanged()` then `OnCurrentObjectChanged()` (`DevExpress.ExpressApp/DetailView.cs:230-247`, esp. 245-246). Next/Previous therefore re-runs `UpdateItemVisibility`; no stale Close/Reopen in a DetailView.
+**4b. `IsObjectFitForCriteria` with enum `BinaryOperator` on EF Core — works, VERIFIED.** `BaseObjectSpace.IsObjectFitForCriteria` evaluates in memory via `GetExpressionEvaluator(obj.GetType(), criteria).Fit(obj)` (`BaseObjectSpace.cs:859-879`) — provider-agnostic, no EF translation involved. It returns `null` on exception; the PoC's `== true` treats that as not-fitting, which is safe.
+
+**5. Enum criteria round-trip — works, VERIFIED.** `criteria.ToString()` serializes the enum operand as `##Enum#<typeName>,<value>#` (`Win/DevExpress.Data/Filtering/Criteria.cs:943` + `EnumProcessingHelper.ToStringEnumIfNeeded`, 3118-3135). Parsing resolves it via `ExtractEnumIfNeeded` against `stringsToEnumType`, which XAF populates for every enum member of every registered business object — `EFCoreTypeInfoSource.cs:94,101` → `BaseTypeInfoSource.RegisterUsedEnumerations` (`BaseTypeInfoSource.cs:230-236`). `SampleStatus` is a member of `Sample`, so it is registered. XAF parses `TargetObjectsCriteria` via `LocalizedCriteriaWrapper.ParseCriteriaWithReadOnlyParameters` (`ActionsCriteriaViewController.cs:145,165`) and evaluates per selected object with `TargetObjectsCriteriaMode.TrueForAll` (`ActionsCriteriaViewController.cs:247-262`). Not asserted by the smoke script in the before state — source-verified only.
+
+**6. Silent commit of unsaved edits — real issue, see finding F1.**
+
+**7. README vs sources — no false claim found.**
+- Limit 1: `DxToolbar.razor.cs:73-75` — `AdaptivityAutoHideRootItems = true`, `AdaptivityAutoCollapseItemsToIcons = true`, `AdaptivityMinRootItemCount = 0`. ("DxToolbarModel leaves both unset" is literally true — `Has_…` false, `DxToolbarModel.cs:65-82` — and the effective getter default is `true`.) VERIFIED.
+- Limit 2: both writers and their order verified above; default 1000 verified; Model Editor path exists because `IModelActionBlazor` is extended onto `IModelAction` (`SystemModule/Module.cs:226`). VERIFIED.
+- Limit 3: `ChoiceActionItem` has `Active` (`BoolList`, `ChoiceActionItem.cs:241`) and no criteria member. VERIFIED.
+- Limit 4: verified against the shipped 26.1.7 template (`Offline Packages/devexpress.xaf.projecttemplates/26.1.7/Content/XAF.App/XafApp._1.Blazor.Server/Model.xafml` contains `FormStyle="Ribbon"` — byte-identical to the repo file except `Standard`). With Ribbon, view actions render in the ribbon (`ApplicationRibbonWindowTemplate`/`DetailRibbonFormTemplate`), not a DxToolbar. VERIFIED.
+- Limit 5: `ApplicationWindowTemplate.cs:66-70` — `Toolbar` (get-only) is assigned only in the non-TabbedMDI branch, so it is `null` in TabbedMDI; `GetActionControlContainers` then returns only `HeaderToolbar` containers. The view toolbar is the child tab's `DetailFormTemplate.Toolbar` (`DetailFormTemplate.cs:56-57`; created for `TemplateContext.View` in TabbedMDI at `BlazorApplication.cs:163-165`). VERIFIED.
+- The "2152px" figure is a runtime measurement the smoke script doesn't assert (it only checks fit/overflow); not false, just not pinned by a test. The smoke's `.main-toolbar .dxbl-toolbar` selector matches the real markup (`DetailFormTemplateComponent.razor:6`).
+
+**8. Assumptions and their proofs.**
+- WindowController activated before first `TemplateChanged` → source citations in Q2; runtime: Tuned fits at 800px.
+- `e.Control` is the toolbar item control → `ActionControlBase.cs:112` + `ActionControlsSiteController.cs:76`; runtime: A+B screenshots show priority order.
+- `ChoiceActionItem.Active["…"]` hides the dropdown item → runtime smoke (Closed/Active rows), source `ChoiceActionItem.cs:241`.
+- DetailView raises `SelectionChanged` on navigation → source `DetailView.cs:245-246`; **no runtime test covers DetailView item hiding** (smoke checks hiding only on the ListView) — source-verified only.
+- Enum criteria string round-trips → source (Q5); before-state enablement not smoke-asserted — source-verified only.
+- DxToolbar defaults are adaptive → source + runtime before/after.
+- "0 warnings build" → **no test exists; I did not build** (review-only constraint).
+
+## Findings
+
+**F1 — SHOULD-FIX — VERIFIED.** `XafToolbar.Module/Controllers/SampleControllers.cs:33, 55, 77, 88` — every command ends in `ObjectSpace.CommitChanges()`, which commits *all* modified objects in the ObjectSpace (`BaseObjectSpace.cs:389-405` → `DoCommit()`), not just the selected ones. Concrete input: open Sample 01's DetailView, edit Name without saving, run Status → Put on hold → the unsaved Name edit is silently persisted; XAF's unsaved-changes confirmation (`IUnsavedChangesConfirmationService`, used only on view close in `BlazorMdiWindow`) does not guard this. Same in a ListView with an unsaved inline edit on a selected row. Fix: confirm first via `IUnsavedChangesConfirmationService`, or commit only the command's changes (e.g. snapshot `ObjectSpace.ModifiedObjects` before/after, or run the command in its own ObjectSpace). Worth fixing even in a PoC — it changes user-visible data semantics.
+
+**F2 — ACCEPTED-RISK — ASSUMPTION (source-verified, runtime-unproven).** `XafToolbar.Module/Controllers/SampleCommandsController.cs:59` relies on `View.SelectionChanged` firing in a DetailView when the current object changes. Source proves it (`DetailView.cs:245-246`), but `tools/ToolbarSmoke.cs` only exercises item hiding on the ListView — no test opens a DetailView, navigates Next/Previous, and re-checks Close/Reopen. Concrete input if the assumption were wrong: DetailView on a Closed record, navigate to an Active record → stale Reopen/Close visibility. Fix: extend the smoke with a DetailView navigation check.
+
+BLOCKING: 0, SHOULD-FIX: 1, ACCEPTED-RISK: 1
+exit code 0, 16.1 minutes, run dir %TEMP%\vibe-runs\round-1-implementation-out-20261203-202824
