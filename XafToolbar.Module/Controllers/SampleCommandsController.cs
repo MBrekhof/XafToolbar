@@ -13,7 +13,8 @@ namespace XafToolbar.Module.Controllers;
 // Either way every command ends in the subclass's Execute(commandId, ...) switch, so the logic is written once.
 public abstract class SampleCommandsController : ObjectViewController<ObjectView, Sample> {
     // Criteria (optional): the command only applies when every selected object fits it.
-    protected sealed record Command(string Id, string Caption, string ImageName, CriteriaOperator Criteria = null);
+    // ListViewOnly: the command is offered in ListViews only (e.g. it creates objects that must be saved right away).
+    protected sealed record Command(string Id, string Caption, string ImageName, CriteriaOperator Criteria = null, bool ListViewOnly = false);
 
     private readonly Command[] commands;
     private readonly SingleChoiceAction dropdown;
@@ -42,6 +43,7 @@ public abstract class SampleCommandsController : ObjectViewController<ObjectView
                     // A SimpleAction has per-action criteria built in. A ChoiceActionItem has not: see UpdateItemVisibility.
                     TargetObjectsCriteria = command.Criteria?.ToString(),
                     TargetObjectsCriteriaMode = TargetObjectsCriteriaMode.TrueForAll,
+                    TargetViewType = command.ListViewOnly ? ViewType.ListView : ViewType.Any,
                 };
                 action.Execute += (_, e) => Run(command.Id, e.SelectedObjects);
             }
@@ -64,7 +66,11 @@ public abstract class SampleCommandsController : ObjectViewController<ObjectView
     protected override void OnActivated() {
         base.OnActivated();
         if(dropdown != null) {
+            foreach(var command in commands.Where(c => c.ListViewOnly)) {
+                dropdown.Items.FindItemByID(command.Id).Active["ListViewOnly"] = View is ListView;
+            }
             View.SelectionChanged += View_SelectionChanged;
+            ObjectSpace.ObjectChanged += ObjectSpace_ObjectChanged;
             UpdateItemVisibility();
         }
     }
@@ -72,11 +78,21 @@ public abstract class SampleCommandsController : ObjectViewController<ObjectView
     protected override void OnDeactivated() {
         if(dropdown != null) {
             View.SelectionChanged -= View_SelectionChanged;
+            ObjectSpace.ObjectChanged -= ObjectSpace_ObjectChanged;
         }
         base.OnDeactivated();
     }
 
     private void View_SelectionChanged(object sender, EventArgs e) => UpdateItemVisibility();
+
+    // A user editing Status in the DetailView changes what the criteria say without changing the selection.
+    // ponytail: recomputes on any property change of a selected object; filter on the criteria's properties if
+    // the criteria ever get expensive.
+    private void ObjectSpace_ObjectChanged(object sender, ObjectChangedEventArgs e) {
+        if(e.Object != null && View.SelectedObjects.Contains(e.Object)) {
+            UpdateItemVisibility();
+        }
+    }
 
     private void Run(string commandId, IList selectedObjects) {
         Execute(commandId, selectedObjects.OfType<Sample>().ToList());

@@ -61,7 +61,8 @@ public class SampleToolsController : SampleCommandsController {
     private const string Duplicate = nameof(Duplicate), Validate = nameof(Validate), Normalize = nameof(Normalize);
 
     public SampleToolsController() : base("SampleTools", "Tools", PredefinedCategory.Tools, "Action_SimpleAction",
-        new(Duplicate, "Duplicate", "Action_CloneMerge_Clone_Object"),
+        // ListView only: in a DetailView the copies would wait for Save (CommitInListView), which nobody expects.
+        new(Duplicate, "Duplicate", "Action_CloneMerge_Clone_Object", ListViewOnly: true),
         new(Validate, "Check names", "Action_Validation_Validate"),
         new(Normalize, "Normalize names", "Action_Edit")) { }
 

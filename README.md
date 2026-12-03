@@ -73,29 +73,43 @@ controllers.
 - Both routes call the same `Execute(commandId, samples)`, and each controller dispatches with a `switch` on the item
   id (const strings, no if-chain).
 - **Hiding one item but keeping the rest:** a `SimpleAction` has `TargetObjectsCriteria`, but a `ChoiceActionItem` has
-  no per-item criteria. The base class therefore sets `item.Active["FitsSelection"]` on `View.SelectionChanged` (and
-  after each execute). It does this by evaluating the command's `CriteriaOperator` against every selected object with
-  `ObjectSpace.IsObjectFitForCriteria`.
+  no per-item criteria. The base class therefore sets `item.Active["FitsSelection"]` itself. It does this by evaluating
+  the command's `CriteriaOperator` against every selected object with `ObjectSpace.IsObjectFitForCriteria`, at three
+  points:
+  - on `View.SelectionChanged`, which a DetailView also raises on record navigation;
+  - on `ObjectSpace.ObjectChanged` for a selected object, so a Status edit in the DetailView editor counts;
+  - after each execute.
 - Example: select a Closed record and the Status dropdown shows Activate / Put on hold / Reopen, with Close hidden.
   Select an Active one and Reopen is hidden instead. `tools/ToolbarSmoke.cs` checks both cases, in the ListView and
   across DetailView record navigation.
 - Commands commit in a ListView only. In a DetailView the change joins the user's pending edit and is saved with
   Save: `CommitChanges` is ObjectSpace-wide and would otherwise also save unsaved edits.
+- A command can be `ListViewOnly`, for example Duplicate. In a DetailView its copies would sit unsaved until Save. A
+  ListView-only SimpleAction gets `TargetViewType = ListView`; a ListView-only dropdown item gets
+  `item.Active["ListViewOnly"]`.
 
 ## Part B: toolbar overflow behaviour
 
-`XafToolbar.Blazor.Server/Controllers/ToolbarAdaptivityController.cs` is one `WindowController` for all view toolbars.
+`XafToolbar.Blazor.Server/Controllers/ToolbarAdaptivityController.cs` is one plain `Controller` for all view toolbars.
+A plain `Controller` runs in every frame: the tab windows, popups, and nested frames (a DetailView's collection
+ListViews, where `NestedFrameTemplate` is also an `ITemplateToolbarProvider`).
 
 - On `Frame.TemplateChanged`, if the template is an `ITemplateToolbarProvider` with a toolbar, it sets
   `Toolbar.ToolbarModel` (`DxToolbarModel`):
   - `AdaptivityAutoHideRootItems = true`
   - `AdaptivityAutoCollapseItemsToIcons = true`
   - `AdaptivityMinRootItemCount = 2`
-- It subscribes to `action.CustomizeControl` for the Sample actions. When `e.Control` is a
+- In `OnActivated`, and again on `Frame.TemplateChanging` (before XAF binds the toolbar), it subscribes to
+  `action.CustomizeControl` for the Sample actions. When `e.Control` is a
   `DxActionItemActionControlBase<DxToolbarItemModel>` (a toolbar item, not the context-menu copy), it sets
   `Model.AdaptivePriority`.
-- Priorities are kept in one table per action group: Status 0, Date 1500, Tools 2000, Export 3000. **Higher values move
-  into "…" first.** Every other action keeps XAF's model default of 1000, so New/Delete/Refresh outlive Tools and Export.
+- Priorities are kept in one table keyed by the owning controller type (`typeof(SampleStatusController)` = 0, Date
+  1500, Tools 2000, Export 3000). A renamed action id can't silently drop its priority, and a renamed controller breaks
+  the build. **Higher values move into "…" first.** Every other action keeps XAF's model default of 1000, so
+  New/Delete/Refresh outlive Tools and Export.
+- **In a real app, put the priorities in the model instead.** `IModelActionBlazor.AdaptivePriority` can be set per
+  action in `Model.xafml`, or from code in a `ModelNodesGeneratorUpdater`. The `CustomizeControl` code then reduces to
+  the three DxToolbarModel settings above. This PoC uses `CustomizeControl` because the brief asked for it.
 - The type and member names were checked against the installed 26.1.7 sources; the controller's header comment lists
   each one with its file.
 
@@ -113,9 +127,16 @@ controllers.
 4. **The generated `Model.xafml` sets `FormStyle="Ribbon"`.** Actions then render in a DxRibbon, not a DxToolbar, so
    none of Part B applies. This PoC sets `FormStyle="Standard"`, a model option rather than a template change.
 5. **TabbedMDI:** `ApplicationWindowTemplate.Toolbar` is `null` there. The view toolbar belongs to each tab's
-   `DetailFormTemplate`, which is why the controller looks for `ITemplateToolbarProvider` on every window.
-6. **Nested frames** (a DetailView's collection ListViews) are not Windows, so a `WindowController` does not reach
-   them. Derive from `Controller` if they need the same treatment.
+   `DetailFormTemplate`, which is why the controller looks for `ITemplateToolbarProvider` on every frame.
+6. **Nested frames** (a DetailView's collection ListViews) are not Windows, so a `WindowController` doesn't reach them.
+   The controller is a plain `Controller` for that reason, which brings two traps:
+   - Its `Active` list starts empty, so setting an `Active` key in the constructor activates it before it has a
+     Frame. Set the key in `OnFrameAssigned`.
+   - It activates during `Frame.RegisterController`. At frame creation `Frame.Controllers` is already complete
+     (`Frame.Initialize` adds every controller before registering any), but a controller registered later is not seen
+     in `OnActivated`. The controller re-collects actions on `Frame.TemplateChanging` to cover that.
+
+   Sample has no collections, so the nested-frame path is verified in source only, not at runtime.
 7. **Dropdown captions take space**: a SingleChoiceAction with `ShowItemsOnClick` renders caption + chevron. At 800px
    the adaptive toolbar collapses it to icon + chevron, as with any other item.
 

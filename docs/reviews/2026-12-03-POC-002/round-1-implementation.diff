@@ -1,0 +1,331 @@
+diff --git a/README.md b/README.md
+index 4e8bbb3..f267fad 100644
+--- a/README.md
++++ b/README.md
+@@ -73,29 +73,43 @@ controllers.
+ - Both routes call the same `Execute(commandId, samples)`, and each controller dispatches with a `switch` on the item
+   id (const strings, no if-chain).
+ - **Hiding one item but keeping the rest:** a `SimpleAction` has `TargetObjectsCriteria`, but a `ChoiceActionItem` has
+-  no per-item criteria. The base class therefore sets `item.Active["FitsSelection"]` on `View.SelectionChanged` (and
+-  after each execute). It does this by evaluating the command's `CriteriaOperator` against every selected object with
+-  `ObjectSpace.IsObjectFitForCriteria`.
++  no per-item criteria. The base class therefore sets `item.Active["FitsSelection"]` itself. It does this by evaluating
++  the command's `CriteriaOperator` against every selected object with `ObjectSpace.IsObjectFitForCriteria`, at three
++  points:
++  - on `View.SelectionChanged`, which a DetailView also raises on record navigation;
++  - on `ObjectSpace.ObjectChanged` for a selected object, so a Status edit in the DetailView editor counts;
++  - after each execute.
+ - Example: select a Closed record and the Status dropdown shows Activate / Put on hold / Reopen, with Close hidden.
+   Select an Active one and Reopen is hidden instead. `tools/ToolbarSmoke.cs` checks both cases, in the ListView and
+   across DetailView record navigation.
+ - Commands commit in a ListView only. In a DetailView the change joins the user's pending edit and is saved with
+   Save: `CommitChanges` is ObjectSpace-wide and would otherwise also save unsaved edits.
++- A command can be `ListViewOnly`, for example Duplicate. In a DetailView its copies would sit unsaved until Save. A
++  ListView-only SimpleAction gets `TargetViewType = ListView`; a ListView-only dropdown item gets
++  `item.Active["ListViewOnly"]`.
+ 
+ ## Part B: toolbar overflow behaviour
+ 
+-`XafToolbar.Blazor.Server/Controllers/ToolbarAdaptivityController.cs` is one `WindowController` for all view toolbars.
++`XafToolbar.Blazor.Server/Controllers/ToolbarAdaptivityController.cs` is one plain `Controller` for all view toolbars.
++A plain `Controller` runs in every frame: the tab windows, popups, and nested frames (a DetailView's collection
++ListViews, where `NestedFrameTemplate` is also an `ITemplateToolbarProvider`).
+ 
+ - On `Frame.TemplateChanged`, if the template is an `ITemplateToolbarProvider` with a toolbar, it sets
+   `Toolbar.ToolbarModel` (`DxToolbarModel`):
+   - `AdaptivityAutoHideRootItems = true`
+   - `AdaptivityAutoCollapseItemsToIcons = true`
+   - `AdaptivityMinRootItemCount = 2`
+-- It subscribes to `action.CustomizeControl` for the Sample actions. When `e.Control` is a
++- On `Frame.TemplateChanging`, it subscribes to `action.CustomizeControl` for the Sample actions. This happens after
++  every controller is registered and before XAF binds the toolbar. When `e.Control` is a
+   `DxActionItemActionControlBase<DxToolbarItemModel>` (a toolbar item, not the context-menu copy), it sets
+   `Model.AdaptivePriority`.
+-- Priorities are kept in one table per action group: Status 0, Date 1500, Tools 2000, Export 3000. **Higher values move
+-  into "…" first.** Every other action keeps XAF's model default of 1000, so New/Delete/Refresh outlive Tools and Export.
++- Priorities are kept in one table keyed by the owning controller type (`typeof(SampleStatusController)` = 0, Date
++  1500, Tools 2000, Export 3000). A renamed action id can't silently drop its priority, and a renamed controller breaks
++  the build. **Higher values move into "…" first.** Every other action keeps XAF's model default of 1000, so
++  New/Delete/Refresh outlive Tools and Export.
++- **In a real app, put the priorities in the model instead.** `IModelActionBlazor.AdaptivePriority` can be set per
++  action in `Model.xafml`, or from code in a `ModelNodesGeneratorUpdater`. The `CustomizeControl` code then reduces to
++  the three DxToolbarModel settings above. This PoC uses `CustomizeControl` because the brief asked for it.
+ - The type and member names were checked against the installed 26.1.7 sources; the controller's header comment lists
+   each one with its file.
+ 
+@@ -113,9 +127,15 @@ controllers.
+ 4. **The generated `Model.xafml` sets `FormStyle="Ribbon"`.** Actions then render in a DxRibbon, not a DxToolbar, so
+    none of Part B applies. This PoC sets `FormStyle="Standard"`, a model option rather than a template change.
+ 5. **TabbedMDI:** `ApplicationWindowTemplate.Toolbar` is `null` there. The view toolbar belongs to each tab's
+-   `DetailFormTemplate`, which is why the controller looks for `ITemplateToolbarProvider` on every window.
+-6. **Nested frames** (a DetailView's collection ListViews) are not Windows, so a `WindowController` does not reach
+-   them. Derive from `Controller` if they need the same treatment.
++   `DetailFormTemplate`, which is why the controller looks for `ITemplateToolbarProvider` on every frame.
++6. **Nested frames** (a DetailView's collection ListViews) are not Windows, so a `WindowController` doesn't reach them.
++   The controller is a plain `Controller` for that reason, which brings two traps:
++   - Its `Active` list starts empty, so setting an `Active` key in the constructor activates it before it has a
++     Frame. Set the key in `OnFrameAssigned`.
++   - It activates while the Frame is still registering controllers, so `Frame.Controllers` can be incomplete in
++     `OnActivated`. Collect actions on `Frame.TemplateChanging`.
++
++   Sample has no collections, so the nested-frame path is verified in source only, not at runtime.
+ 7. **Dropdown captions take space**: a SingleChoiceAction with `ShowItemsOnClick` renders caption + chevron. At 800px
+    the adaptive toolbar collapses it to icon + chevron, as with any other item.
+ 
+diff --git a/XafToolbar.Blazor.Server/Controllers/ToolbarAdaptivityController.cs b/XafToolbar.Blazor.Server/Controllers/ToolbarAdaptivityController.cs
+index 8f318d3..18e5699 100644
+--- a/XafToolbar.Blazor.Server/Controllers/ToolbarAdaptivityController.cs
++++ b/XafToolbar.Blazor.Server/Controllers/ToolbarAdaptivityController.cs
+@@ -4,6 +4,7 @@ using DevExpress.ExpressApp.Blazor.Components.Models;
+ using DevExpress.ExpressApp.Blazor.Templates;
+ using DevExpress.ExpressApp.Blazor.Templates.ActionControls;
+ using XafToolbar.Module;
++using XafToolbar.Module.Controllers;
+ 
+ namespace XafToolbar.Blazor.Server.Controllers;
+ 
+@@ -25,17 +26,20 @@ namespace XafToolbar.Blazor.Server.Controllers;
+ //     the action control as e.Control. So a value set in CustomizeControl wins over the model value.
+ //   - DxToolbar's own defaults (DevExpress.Blazor 26.1 DxToolbar.razor.cs): AdaptivityAutoHideRootItems = true,
+ //     AdaptivityAutoCollapseItemsToIcons = true, AdaptivityMinRootItemCount = 0.
+-// ponytail: WindowController per the brief; nested frames (a DetailView's collection ListViews) are not Windows, so
+-// derive from Controller instead if their toolbars need the same treatment.
+-public sealed class ToolbarAdaptivityController : WindowController {
++//   - NestedFrameTemplate implements ITemplateToolbarProvider as well. A plain Controller (not a WindowController) is
++//     created for nested frames too (XafApplication.CreateNestedFrame), so a DetailView's collection ListViews get
++//     the same toolbar treatment.
++public sealed class ToolbarAdaptivityController : Controller {
+     // Higher AdaptivePriority = moves into the "..." menu first (DxToolbarItemBase.AdaptivePriority docs).
+-    // Every action not listed keeps XAF's model default, 1000. Keys are the group ids of the Sample controllers:
+-    // the dropdown action's id in Part A, the prefix of each SimpleAction id ("SampleExport.Csv") in the before state.
+-    private static readonly Dictionary<string, int> PriorityByGroup = new() {
+-        ["SampleStatus"] = 0,      // stays on the toolbar longest
+-        ["SampleDates"] = 1500,
+-        ["SampleTools"] = 2000,
+-        ["SampleExport"] = 3000,   // first into "..."
++    // Every action not listed keeps XAF's model default, 1000. Keyed by the controller that owns the action, so a
++    // renamed action id cannot silently drop its priority (and typeof() breaks the build if a controller is renamed).
++    // In a real app the model is the better home: IModelActionBlazor.AdaptivePriority per action in Model.xafml,
++    // no code at all (see README, XAF API limits 2).
++    private static readonly Dictionary<Type, int> PriorityByController = new() {
++        [typeof(SampleStatusController)] = 0,      // stays on the toolbar longest
++        [typeof(SampleDatesController)] = 1500,
++        [typeof(SampleToolsController)] = 2000,
++        [typeof(SampleExportController)] = 3000,   // first into "..."
+     };
+     private const int MinRootItemCount = 2;
+ 
+@@ -43,34 +47,58 @@ public sealed class ToolbarAdaptivityController : WindowController {
+ 
+     private static ToolbarAdaptivityMode Mode => ToolbarDemoOptions.Adaptivity;
+ 
+-    public ToolbarAdaptivityController() {
++    // Not in the constructor: a plain Controller's Active list starts empty, so setting a key to true there activates
++    // it before it has a Frame (Controller.cs activeList_ResultValueChanged). Frame.RegisterController calls SetFrame
++    // (-> OnFrameAssigned) and then sets the "Frame" key.
++    protected override void OnFrameAssigned() {
++        base.OnFrameAssigned();
+         // Default = leave XAF/DxToolbar alone, so the controller does nothing.
+         Active["ToolbarDemo:Adaptivity"] = Mode != ToolbarAdaptivityMode.Default;
+     }
+ 
+     protected override void OnActivated() {
+         base.OnActivated();
++        Frame.TemplateChanging += Frame_TemplateChanging;
+         Frame.TemplateChanged += Frame_TemplateChanged;
++        SubscribeToActions();
++        ConfigureToolbar();
++    }
++
++    protected override void OnDeactivated() {
++        Frame.TemplateChanging -= Frame_TemplateChanging;
++        Frame.TemplateChanged -= Frame_TemplateChanged;
++        UnsubscribeFromActions();
++        base.OnDeactivated();
++    }
++
++    // A plain Controller activates while the Frame is still registering controllers (Frame.RegisterController), so
++    // Frame.Controllers can be incomplete in OnActivated. TemplateChanging fires after all controllers are registered
++    // and before ActionControlsSiteController binds the toolbar in TemplateChanged (Frame.SetTemplate), so the
++    // subscriptions are (re)made there.
++    private void Frame_TemplateChanging(object sender, EventArgs e) => SubscribeToActions();
++
++    private void Frame_TemplateChanged(object sender, EventArgs e) => ConfigureToolbar();
++
++    private void SubscribeToActions() {
++        UnsubscribeFromActions();
++        if(Mode != ToolbarAdaptivityMode.Tuned) {
++            return;
++        }
+         foreach(var action in Frame.Controllers.Values.SelectMany(c => c.Actions.Cast<ActionBase>())) {
+-            if(Mode == ToolbarAdaptivityMode.Tuned && TryGetPriority(action.Id, out _)) {
++            if(TryGetPriority(action, out _)) {
+                 action.CustomizeControl += Action_CustomizeControl;
+                 customizedActions.Add(action);
+             }
+         }
+-        ConfigureToolbar();
+     }
+ 
+-    protected override void OnDeactivated() {
+-        Frame.TemplateChanged -= Frame_TemplateChanged;
++    private void UnsubscribeFromActions() {
+         foreach(var action in customizedActions) {
+             action.CustomizeControl -= Action_CustomizeControl;
+         }
+         customizedActions.Clear();
+-        base.OnDeactivated();
+     }
+ 
+-    private void Frame_TemplateChanged(object sender, EventArgs e) => ConfigureToolbar();
+-
+     private void ConfigureToolbar() {
+         if(Frame.Template is ITemplateToolbarProvider { Toolbar: { } toolbar }) {
+             bool tuned = Mode == ToolbarAdaptivityMode.Tuned;  // Off = the overflowing "before" state
+@@ -84,13 +112,13 @@ public sealed class ToolbarAdaptivityController : WindowController {
+     private void Action_CustomizeControl(object sender, CustomizeControlEventArgs e) {
+         // Only toolbar items; the same action also gets a context-menu control, which has no AdaptivePriority.
+         if(e.Control is DxActionItemActionControlBase<DxToolbarItemModel> toolbarItem
+-            && TryGetPriority(((ActionBase)sender).Id, out int priority)) {
++            && TryGetPriority((ActionBase)sender, out int priority)) {
+             toolbarItem.Model.AdaptivePriority = priority;
+         }
+     }
+ 
+-    private static bool TryGetPriority(string actionId, out int priority) {
+-        int dot = actionId.IndexOf('.');
+-        return PriorityByGroup.TryGetValue(dot < 0 ? actionId : actionId[..dot], out priority);
++    private static bool TryGetPriority(ActionBase action, out int priority) {
++        priority = 0;
++        return action.Controller != null && PriorityByController.TryGetValue(action.Controller.GetType(), out priority);
+     }
+ }
+diff --git a/XafToolbar.Module/Controllers/SampleCommandsController.cs b/XafToolbar.Module/Controllers/SampleCommandsController.cs
+index dfb403a..bcdbc67 100644
+--- a/XafToolbar.Module/Controllers/SampleCommandsController.cs
++++ b/XafToolbar.Module/Controllers/SampleCommandsController.cs
+@@ -13,7 +13,8 @@ namespace XafToolbar.Module.Controllers;
+ // Either way every command ends in the subclass's Execute(commandId, ...) switch, so the logic is written once.
+ public abstract class SampleCommandsController : ObjectViewController<ObjectView, Sample> {
+     // Criteria (optional): the command only applies when every selected object fits it.
+-    protected sealed record Command(string Id, string Caption, string ImageName, CriteriaOperator Criteria = null);
++    // ListViewOnly: the command is offered in ListViews only (e.g. it creates objects that must be saved right away).
++    protected sealed record Command(string Id, string Caption, string ImageName, CriteriaOperator Criteria = null, bool ListViewOnly = false);
+ 
+     private readonly Command[] commands;
+     private readonly SingleChoiceAction dropdown;
+@@ -42,6 +43,7 @@ public abstract class SampleCommandsController : ObjectViewController<ObjectView
+                     // A SimpleAction has per-action criteria built in. A ChoiceActionItem has not: see UpdateItemVisibility.
+                     TargetObjectsCriteria = command.Criteria?.ToString(),
+                     TargetObjectsCriteriaMode = TargetObjectsCriteriaMode.TrueForAll,
++                    TargetViewType = command.ListViewOnly ? ViewType.ListView : ViewType.Any,
+                 };
+                 action.Execute += (_, e) => Run(command.Id, e.SelectedObjects);
+             }
+@@ -64,7 +66,11 @@ public abstract class SampleCommandsController : ObjectViewController<ObjectView
+     protected override void OnActivated() {
+         base.OnActivated();
+         if(dropdown != null) {
++            foreach(var command in commands.Where(c => c.ListViewOnly)) {
++                dropdown.Items.FindItemByID(command.Id).Active["ListViewOnly"] = View is ListView;
++            }
+             View.SelectionChanged += View_SelectionChanged;
++            ObjectSpace.ObjectChanged += ObjectSpace_ObjectChanged;
+             UpdateItemVisibility();
+         }
+     }
+@@ -72,12 +78,22 @@ public abstract class SampleCommandsController : ObjectViewController<ObjectView
+     protected override void OnDeactivated() {
+         if(dropdown != null) {
+             View.SelectionChanged -= View_SelectionChanged;
++            ObjectSpace.ObjectChanged -= ObjectSpace_ObjectChanged;
+         }
+         base.OnDeactivated();
+     }
+ 
+     private void View_SelectionChanged(object sender, EventArgs e) => UpdateItemVisibility();
+ 
++    // A user editing Status in the DetailView changes what the criteria say without changing the selection.
++    // ponytail: recomputes on any property change of a selected object; filter on the criteria's properties if
++    // the criteria ever get expensive.
++    private void ObjectSpace_ObjectChanged(object sender, ObjectChangedEventArgs e) {
++        if(e.Object != null && View.SelectedObjects.Contains(e.Object)) {
++            UpdateItemVisibility();
++        }
++    }
++
+     private void Run(string commandId, IList selectedObjects) {
+         Execute(commandId, selectedObjects.OfType<Sample>().ToList());
+         UpdateItemVisibility();
+diff --git a/XafToolbar.Module/Controllers/SampleControllers.cs b/XafToolbar.Module/Controllers/SampleControllers.cs
+index 8507804..a777a71 100644
+--- a/XafToolbar.Module/Controllers/SampleControllers.cs
++++ b/XafToolbar.Module/Controllers/SampleControllers.cs
+@@ -61,7 +61,8 @@ public class SampleToolsController : SampleCommandsController {
+     private const string Duplicate = nameof(Duplicate), Validate = nameof(Validate), Normalize = nameof(Normalize);
+ 
+     public SampleToolsController() : base("SampleTools", "Tools", PredefinedCategory.Tools, "Action_SimpleAction",
+-        new(Duplicate, "Duplicate", "Action_CloneMerge_Clone_Object"),
++        // ListView only: in a DetailView the copies would wait for Save (CommitInListView), which nobody expects.
++        new(Duplicate, "Duplicate", "Action_CloneMerge_Clone_Object", ListViewOnly: true),
+         new(Validate, "Check names", "Action_Validation_Validate"),
+         new(Normalize, "Normalize names", "Action_Edit")) { }
+ 
+diff --git a/tools/ToolbarSmoke.cs b/tools/ToolbarSmoke.cs
+index 66f9194..ad72e4c 100644
+--- a/tools/ToolbarSmoke.cs
++++ b/tools/ToolbarSmoke.cs
+@@ -50,6 +50,8 @@ if(dropdowns) {
+     await RunStatusItem(page, "Sample 01", "Activate");
+     await page.GetByRole(AriaRole.Row).Filter(new() { HasText = "Sample 01" }).GetByText("Active").WaitForAsync(new() { Timeout = 5000 });
+     Check(true, "Status > Activate restored the row");
++    var listTools = await OpenItems(page, "Tools");   // Sample 01 is still selected
++    Check(listTools.Contains("Duplicate"), $"ListView: Tools items = {string.Join(", ", listTools)}");
+ 
+     // DetailView: item visibility follows record navigation (DetailView raises SelectionChanged on CurrentObject change).
+     await page.GetByRole(AriaRole.Gridcell, new() { Name = "Sample 03", Exact = true }).ClickAsync();
+@@ -60,6 +62,8 @@ if(dropdowns) {
+     await page.GetByRole(AriaRole.Tab, new() { Name = "Sample 04" }).WaitForAsync();   // seeded as Draft
+     var detailDraft = await OpenStatusItems(page);
+     Check(detailDraft.Contains("Close") && !detailDraft.Contains("Reopen"), $"DetailView after Next, Draft record: Status items = {string.Join(", ", detailDraft)}");
++    var detailTools = await OpenItems(page, "Tools");
++    Check(!detailTools.Contains("Duplicate"), $"DetailView: Tools items = {string.Join(", ", detailTools)} (Duplicate is ListView-only)");
+ 
+     // DetailView: a command must not commit the ObjectSpace (that would save the user's unsaved edits too).
+     await page.GetByRole(AriaRole.Button, new() { Name = "Status", Exact = true }).ClickAsync();
+@@ -67,6 +71,13 @@ if(dropdowns) {
+     await page.WaitForTimeoutAsync(500);
+     Check(await page.GetByRole(AriaRole.Button, new() { Name = "Save", Exact = true }).IsEnabledAsync(),
+         "DetailView: Status > Put on hold leaves the change unsaved (Save enabled)");
++
++    // DetailView: editing Status in the editor (no selection change) must refresh Close/Reopen (ObjectSpace.ObjectChanged).
++    await page.GetByLabel("Status", new() { Exact = true }).ClickAsync();
++    await page.GetByRole(AriaRole.Option, new() { Name = "Closed", Exact = true }).ClickAsync();
++    await page.WaitForTimeoutAsync(500);
++    var edited = await OpenStatusItems(page);
++    Check(edited.Contains("Reopen") && !edited.Contains("Close"), $"DetailView after editing Status to Closed: Status items = {string.Join(", ", edited)}");
+ }
+ 
+ Console.WriteLine($"[{label}] {failures} failure(s)");
+@@ -99,13 +110,17 @@ async Task<List<string>> StatusItemsFor(IPage page, string rowName) {
+     return await OpenStatusItems(page);
+ }
+ 
+-async Task<List<string>> OpenStatusItems(IPage page) {
+-    await page.GetByRole(AriaRole.Button, new() { Name = "Status", Exact = true }).ClickAsync();
++Task<List<string>> OpenStatusItems(IPage page) => OpenItems(page, "Status");
++
++async Task<List<string>> OpenItems(IPage page, string dropdown) {
++    await page.GetByRole(AriaRole.Button, new() { Name = dropdown, Exact = true }).ClickAsync();
+     var items = page.GetByRole(AriaRole.Menuitemcheckbox);
+     await items.First.WaitForAsync();
+     var texts = (await items.AllInnerTextsAsync()).Select(t => t.Trim()).ToList();
+-    await page.Keyboard.PressAsync("Escape");
+-    await page.WaitForTimeoutAsync(300);
++    // Close with an outside click. Escape works in a browser but makes XAF's main.js throw on keyup
++    // (isVisible: null classList), which leaves the menu open now and then.
++    await page.GetByRole(AriaRole.Heading, new() { Level = 1 }).First.ClickAsync();
++    await items.First.WaitForAsync(new() { State = WaitForSelectorState.Hidden, Timeout = 3000 });
+     return texts;
+ }
+ 
