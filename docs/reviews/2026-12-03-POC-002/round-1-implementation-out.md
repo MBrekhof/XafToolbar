@@ -65,4 +65,4 @@ A same-frame view change goes through `DeactivateViewControllers()` → `SetView
 No other findings: the four fixes (plain-Controller + `OnFrameAssigned`/`TemplateChanging`, `ObjectChanged` recompute, `Dictionary<Type,int>` priority lookup, `ListViewOnly`) are all correct against the 26.1.7 sources, and the README's other new claims check out.
 
 BLOCKING: 0, SHOULD-FIX: 1, ACCEPTED-RISK: 0
-exit code 0, 8.7 minutes, run dir C:\Users\marti\AppData\Local\Temp\vibe-runs\round-1-implementation-out-20261203-210245
+exit code 0, 8.7 minutes, run dir %TEMP%\vibe-runs\round-1-implementation-out-20261203-210245
