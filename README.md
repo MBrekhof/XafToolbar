@@ -141,3 +141,8 @@ dotnet run tools/ToolbarSmoke.cs -- before --expect-overflow
 
 It measures the toolbar against the viewport at 1280px and 800px on the ListView and the DetailView and writes
 screenshots. In dropdown mode it also checks item hiding and runs two Status commands.
+
+## License
+
+MIT, see [LICENSE](LICENSE). This covers the code in this repository only. DevExpress XAF and DevExpress Blazor are
+commercial products: building or running the app needs your own DevExpress license.
